@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Wasteland Survival</title>
+<style>
+body{margin:0;overflow:hidden;background:#1b1f1c;color:#e6e1d3;font:14px/1.5 'Trebuchet MS',sans-serif}
+.box{position:fixed;background:#252a24e6;padding:12px 16px;border-left:3px solid #c98a2b}
+#menu,#inv{left:50%;top:50%;transform:translate(-50%,-50%);width:300px;z-index:2}
+#hud{left:12px;bottom:12px;width:200px}#list{right:12px;top:12px}
+#tip{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);text-shadow:0 1px 3px #000;text-align:center}
+#dot{position:fixed;left:50%;top:50%;color:#fff8}
+meter{width:110px;float:right}
+input,button{font:inherit;width:100%;box-sizing:border-box;margin:3px 0;padding:6px}
+[hidden]{display:none}
+</style></head><body>
+<div id="menu" class="box"><h1>Wasteland Survival</h1>
+<input id="name" maxlength="16" placeholder="Nickname (optional)">
+<input id="room" maxlength="8" placeholder="World code (blank makes a new one)">
+<button id="play">Play</button><p id="err"></p></div>
+<div id="hud" class="box" hidden></div><div id="list" class="box" hidden></div><div id="inv" class="box" hidden></div>
+<div id="tip"></div><div id="dot">+</div>
+<div id="credit" style="position:fixed;left:12px;top:8px;text-shadow:0 1px 3px #000">Powered by Poly Haven</div>
+<script>
+// Replaced once the game code loads. If it never does, say why.
+document.getElementById('play').onclick = () => document.getElementById('err').textContent =
+  location.protocol.startsWith('http') && location.host
+    ? 'The game has not loaded. Wait a few seconds and try again. If it persists, check your internet connection and that world.js is beside index.html.'
+    : 'This file was opened directly. Visit the game at its web address.';
+</script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { dressWorld } from './world.js';
+const $ = id => document.getElementById(id);
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, .1, 300);
+const gl = new THREE.WebGLRenderer({ antialias: true });
+gl.setSize(innerWidth, innerHeight); gl.setPixelRatio(Math.min(devicePixelRatio, 1.5)); document.body.prepend(gl.domElement);
+gl.toneMapping = THREE.ACESFilmicToneMapping; gl.shadowMap.enabled = true;
+const composer = new EffectComposer(gl);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), .25, .5, .85));
+composer.addPass(new OutputPass());
+onresize = () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); gl.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight); };
+scene.fog = new THREE.Fog(0x777f78, 15, 110); scene.background = scene.fog.color;
+const hemi = new THREE.HemisphereLight(0xbfc8c0, 0x3a3428, 1.5), sun = new THREE.DirectionalLight(0xffe2b0, 1.2);
+sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -.001;
+Object.assign(sun.shadow.camera, { left: -40, right: 40, top: 40, bottom: -40 });
+scene.add(hemi, sun, sun.target);
+
+const geo = new THREE.BoxGeometry(), mats = {};
+const mat = c => mats[c] ||= new THREE.MeshLambertMaterial({ color: c });
+function box(parent, c, w, h, d, x, y, z) {
+  const m = new THREE.Mesh(geo, mat(c)); m.scale.set(w, h, d); m.position.set(x, y, z); parent.add(m); return m;
+}
+function figure(shirt, skin, size = 1) {
+  const g = new THREE.Group();
+  box(g, shirt, .7, .8, .4, 0, 1.2, 0); box(g, skin, .4, .4, .4, 0, 1.85, 0);
+  g.legs = [-.18, .18].map(x => box(g, 0x2b2a27, .25, .8, .25, x, .4, 0));
+  g.arms = [-.46, .46].map(x => box(g, skin, .18, .7, .18, x, 1.25, 0));
+  g.scale.setScalar(size); scene.add(g); return g;
+}
+const LOOK = { walker: [0x56604a, 0x8a9a74, 1], runner: [0x7a3030, 0x9a9a74, .95], brute: [0x33302c, 0x78866a, 1.6] };
+const COLORS = { food: 0xc9772b, water: 0x3b82b8, wood: 0x8b5a2b, scrap: 0x8d9299, cloth: 0xd8cfb8, bandage: 0xf0f0f0, antibiotic: 0x52c47a, bat: 0x9a6a3a, machete: 0xaab4bc };
+
+const me = { x: 0, y: 0, z: 0, vy: 0 }, players = new Map(), zombies = new Map(), keys = {};
+let ws, myId, code, buildings = [], walls = [], items = [], stats, yaw = 0, pitch = .25, time = .3, flash = '';
+const wallGroup = new THREE.Group(), itemGroup = new THREE.Group(); scene.add(wallGroup, itemGroup);
+const tx = m => ws?.readyState === 1 && ws.send(JSON.stringify(m));
+
+$('room').value = new URLSearchParams(location.search).get('world') || '';
+const stored = k => { try { return localStorage.getItem(k) || ''; } catch { return ''; } };
+const keep = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+$('name').value = stored('wsName');
+function connect() {
+  if (ws && ws.readyState < 2) ws.close();
+  $('err').textContent = 'Connecting…';
+  const name = $('name').value.trim();
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws?room=' + encodeURIComponent($('room').value.trim()));
+  ws.onopen = () => tx({ t: 'join', name, token: stored('wsToken'), room: $('room').value });
+  ws.onclose = e => { if (e.target !== ws) return; $('menu').hidden = false; document.exitPointerLock(); $('err').textContent ||= 'Disconnected. Press Play to reconnect. If it keeps failing, the free daily limit may be used up.'; };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === 'error') $('err').textContent = m.text;
+    if (m.t === 'welcome') {
+      myId = m.id; code = m.code; keep('wsToken', m.token); keep('wsName', $('name').value.trim()); history.replaceState(null, '', '?world=' + code); $('room').value = code; document.activeElement.blur(); Object.assign(me, m.me);
+      $('menu').hidden = true; $('hud').hidden = $('list').hidden = false; $('err').textContent = '';
+      if (!buildings.length) dressWorld(scene, buildings = m.buildings, t => $('credit').textContent = t)
+        .catch(e => { console.warn(e); $('credit').textContent = 'Poly Haven assets could not load. Showing plain materials.'; });
+    }
+    if (m.t === 'tp') { me.x = m.x; me.z = m.z; if (m.died) flash = 'You died. Your gear is gone.', setTimeout(() => flash = '', 4000); }
+    if (m.t === 'world') {
+      items = m.items; walls = m.walls; wallGroup.clear(); itemGroup.clear();
+      walls.forEach(w => box(wallGroup, 0x8b6a42, w.w, 3, w.d, w.x, 1.5, w.z));
+      items.forEach(i => box(itemGroup, COLORS[i.k], .4, .4, .4, i.x, .3, i.z));
+    }
+    if (m.t === 'state') {
+      stats = m.me; time = m.time;
+      sync(players, m.players.filter(p => p.id !== myId), () => figure(0x2f5d7c, 0xc99a76));
+      sync(zombies, m.zombies, z => figure(...LOOK[z.type]));
+      $('list').textContent = 'World ' + code + ': ' + m.players.map(p => p.name).join(', ');
+      hud();
+    }
+  };
+}
+$('play').onclick = connect;
+function sync(map, list, make) {
+  const seen = new Set();
+  for (const d of list) {
+    seen.add(d.id);
+    let o = map.get(d.id);
+    if (!o) map.set(d.id, o = make(d)), o.position.set(d.x, d.y || 0, d.z);
+    o.to = d;
+  }
+  for (const [id, o] of map) if (!seen.has(id)) scene.remove(o), map.delete(id);
+}
+function hud() {
+  const bar = (n, v) => `<div>${n}<meter max="100" value="${v}"></meter></div>`;
+  $('hud').innerHTML = bar('Health', stats.hp) + bar('Food', stats.food) + bar('Water', stats.water) + bar('Stamina', stats.stam) + bar('Infection', stats.inf);
+  const inv = stats.inv, sig = JSON.stringify(inv);
+  if ($('inv').dataset.sig === sig) return;
+  $('inv').dataset.sig = sig; $('inv').textContent = '';
+  const add = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = fn; $('inv').append(b); };
+  $('inv').append('Click to use, Shift-click to drop');
+  for (const k in inv) add(`${k} × ${inv[k]}`, e => tx({ t: e.shiftKey ? 'drop' : 'use', k }));
+  $('inv').append('Craft');
+  add('Bandage (2 cloth)', () => tx({ t: 'craft', k: 'bandage' }));
+  add('Bat (4 wood)', () => tx({ t: 'craft', k: 'bat' }));
+  add('Machete (5 scrap, 2 wood)', () => tx({ t: 'craft', k: 'machete' }));
+}
+const me3 = figure(0x8a6d2f, 0xc99a76);
+onkeydown = e => {
+  if (!$('menu').hidden) return;
+  if (e.code === 'Tab' || e.code === 'Space') e.preventDefault();
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyE') tx({ t: 'pick' });
+  if (e.code === 'KeyB') tx({ t: 'build' });
+  if (e.code === 'Tab') { $('inv').hidden = !$('inv').hidden; if (!$('inv').hidden) document.exitPointerLock(); }
+};
+onkeyup = e => keys[e.code] = false;
+onblur = () => Object.keys(keys).forEach(k => keys[k] = false);
+gl.domElement.onmousedown = e => {
+  if (!document.pointerLockElement) return gl.domElement.requestPointerLock();
+  if (e.button === 0) tx({ t: 'attack' }), me3.swing = .3;
+};
+onmousemove = e => {
+  if (!document.pointerLockElement) return;
+  yaw -= e.movementX * .0025; pitch = Math.max(-.1, Math.min(1.2, pitch + e.movementY * .0025));
+};
+const solid = (x, z) => [...buildings, ...walls].some(b => {
+  const inside = (px, pz) => Math.abs(px - b.x) < b.w / 2 + .5 && Math.abs(pz - b.z) < b.d / 2 + .5;
+  return inside(x, z) && !inside(me.x, me.z);
+});
+const sprinting = () => (keys.ShiftLeft || keys.ShiftRight) && stats?.stam > 5;
+setInterval(() => stats && tx({ t: 'move', x: me.x, y: me.y, z: me.z, yaw, sprint: sprinting() }), 100);
+
+let last = performance.now();
+gl.setAnimationLoop(now => {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  const f = !!keys.KeyW - !!keys.KeyS, s = !!keys.KeyD - !!keys.KeyA, len = Math.hypot(f, s);
+  if (len && stats) {
+    const v = (sprinting() ? 9 : 4.5) * dt / len;
+    const x = me.x + (-Math.sin(yaw) * f + Math.cos(yaw) * s) * v, z = me.z + (-Math.cos(yaw) * f - Math.sin(yaw) * s) * v;
+    if (Math.abs(x) < 200 && !solid(x, me.z)) me.x = x;
+    if (Math.abs(z) < 200 && !solid(me.x, z)) me.z = z;
+  }
+  if (keys.Space && me.y === 0) me.vy = 6;
+  me.vy -= 18 * dt; me.y = Math.max(0, me.y + me.vy * dt); if (!me.y) me.vy = 0;
+  me3.position.set(me.x, me.y, me.z); me3.rotation.y = yaw + Math.PI;
+  const step = Math.sin(now / 110) * .6;
+  me3.legs[0].rotation.x = len ? step : 0; me3.legs[1].rotation.x = len ? -step : 0;
+  me3.swing = Math.max(0, (me3.swing || 0) - dt); me3.arms[1].rotation.x = -me3.swing * 7;
+  for (const [map, isZ] of [[players, false], [zombies, true]]) for (const o of map.values()) {
+    const d = o.to, moving = Math.hypot(d.x - o.position.x, d.z - o.position.z) > .05;
+    o.position.lerp(new THREE.Vector3(d.x, d.y || 0, d.z), Math.min(1, dt * 12));
+    o.rotation.y = isZ ? d.ry : d.yaw + Math.PI;
+    o.legs[0].rotation.x = moving ? step : 0; o.legs[1].rotation.x = moving ? -step : 0;
+    if (isZ) o.arms.forEach(a => a.rotation.x = -1.3);
+  }
+  const day = Math.max(0, Math.min(1, Math.sin(time * Math.PI * 2) + .5));
+  hemi.intensity = .25 + day * .6; sun.intensity = .2 + day * 2.8; sun.color.set(0xffa860);
+  sun.position.set(me.x - 45, 24, me.z + 25); sun.target.position.set(me.x, 0, me.z);
+  scene.backgroundIntensity = scene.environmentIntensity = .12 + day * .7;
+  scene.fog.color.set(0x0a0e16).lerp(new THREE.Color(0xb08a66), day);
+  const d = 6 * Math.cos(pitch);
+  camera.position.set(me.x + Math.sin(yaw) * d, me.y + 2.2 + 6 * Math.sin(pitch), me.z + Math.cos(yaw) * d);
+  camera.lookAt(me.x, me.y + 2, me.z);
+  const near = items.find(i => Math.hypot(i.x - me.x, i.z - me.z) < 2.5);
+  $('tip').textContent = flash || (near ? 'E: pick up ' + near.k : stats ? 'Click to look around. Tab: inventory. B: build wall (5 wood)' : '');
+  composer.render();
+});
+</script></body></html>
